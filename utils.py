@@ -1,178 +1,105 @@
 """
 Utility Module
-===============
-Helper functions for creating labeled image grids and text overlays
-used by the main real-time application.
+==============
+Helper functions for compression comparison and histogram plotting.
 """
 
 import cv2
 import numpy as np
+from collections import Counter
+import heapq
+import tempfile
+import os
 
 
-# Display constants
-CELL_SIZE = 120          # Each cell in the grid is 120x120 pixels
-LABEL_HEIGHT = 25        # Height reserved for text label above each image
-FONT = cv2.FONT_HERSHEY_SIMPLEX
-FONT_SCALE = 0.4
-FONT_THICKNESS = 1
-FONT_COLOR = (0, 255, 0)       # Green text
-BG_COLOR = (30, 30, 30)        # Dark gray background
-BORDER_COLOR = (80, 80, 80)    # Subtle border
-
-
-def create_labeled_grid(images, labels, cols=2, cell_size=CELL_SIZE):
+def plot_histogram_image(img, width=400, height=250):
     """
-    Arranges images into a labeled grid for panel display.
-    
-    Args:
-        images: list of grayscale or BGR images
-        labels: list of string labels for each image
-        cols: number of columns in the grid
-        cell_size: size of each cell (square)
-    
-    Returns:
-        BGR image of the complete grid
+    Creates a histogram visualization as a NumPy image array.
+    Returns a grayscale histogram plot image.
     """
-    n = len(images)
-    rows = (n + cols - 1) // cols  # Ceiling division
+    if len(img.shape) == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    hist = cv2.calcHist([img], [0], None, [256], [0, 256])
+    hist = hist / hist.max() * height
 
-    total_w = cols * cell_size
-    total_h = rows * (cell_size + LABEL_HEIGHT)
+    canvas = np.zeros((height + 30, width, 3), dtype=np.uint8)
+    canvas[:] = (20, 20, 30)
 
-    # Create canvas
-    canvas = np.full((total_h, total_w, 3), BG_COLOR, dtype=np.uint8)
+    bin_w = width / 256
+    for x in range(256):
+        bar_h = int(hist[x][0])
+        x1 = int(x * bin_w)
+        x2 = int((x + 1) * bin_w)
+        color = (
+            max(0, 255 - x),
+            min(x, 255 - x) * 2,
+            x
+        )
+        cv2.rectangle(canvas, (x1, height - bar_h), (x2, height), color, -1)
 
-    for idx in range(n):
-        row = idx // cols
-        col = idx % cols
-
-        x = col * cell_size
-        y = row * (cell_size + LABEL_HEIGHT)
-
-        # Get and resize image
-        img = images[idx]
-        if img is None:
-            continue
-
-        # Convert grayscale to BGR if needed
-        if len(img.shape) == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-
-        # Resize to fit cell
-        img_resized = cv2.resize(img, (cell_size, cell_size))
-
-        # Place image below the label area
-        canvas[y + LABEL_HEIGHT:y + LABEL_HEIGHT + cell_size, x:x + cell_size] = img_resized
-
-        # Draw label
-        label = labels[idx] if idx < len(labels) else ""
-        text_size = cv2.getTextSize(label, FONT, FONT_SCALE, FONT_THICKNESS)[0]
-        text_x = x + (cell_size - text_size[0]) // 2  # Center text
-        text_y = y + LABEL_HEIGHT - 8
-        cv2.putText(canvas, label, (text_x, text_y), FONT, FONT_SCALE,
-                    FONT_COLOR, FONT_THICKNESS, cv2.LINE_AA)
-
-        # Draw subtle border
-        cv2.rectangle(canvas, (x, y + LABEL_HEIGHT),
-                      (x + cell_size - 1, y + LABEL_HEIGHT + cell_size - 1),
-                      BORDER_COLOR, 1)
+    cv2.putText(canvas, "0", (5, height + 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 180, 180), 1)
+    cv2.putText(canvas, "255", (width - 30, height + 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (180, 180, 180), 1)
 
     return canvas
 
 
-def create_text_panel(lines, width=300, line_height=22, title=None):
+def get_compression_stats(img):
     """
-    Creates a panel image containing text lines.
-    Used for displaying feature values, compression stats, etc.
-    
-    Args:
-        lines: list of strings to display
-        width: width of the panel
-        line_height: pixel height per line
-        title: optional title displayed at top in different color
-    
-    Returns:
-        BGR image of the text panel
+    Computes JPEG vs PNG compression comparison stats.
+    Returns a dict with stats and decoded images.
     """
-    n_lines = len(lines) + (2 if title else 0)
-    height = max(n_lines * line_height + 20, 60)
+    if len(img.shape) == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    canvas = np.full((height, width, 3), BG_COLOR, dtype=np.uint8)
+    original_size = img.size
+    _, png_enc = cv2.imencode('.png', img)
+    png_size = len(png_enc)
 
-    y = 20
-    if title:
-        cv2.putText(canvas, title, (10, y), FONT, 0.55,
-                    (0, 200, 255), 1, cv2.LINE_AA)  # Orange title
-        y += line_height + 5
-        cv2.line(canvas, (10, y - 10), (width - 10, y - 10), BORDER_COLOR, 1)
-        y += 5
+    results = {}
+    stats = []
+    stats.append(f"Original: {original_size:,} bytes (uncompressed)")
+    stats.append(f"PNG (lossless): {png_size:,} bytes")
 
-    for line in lines:
-        cv2.putText(canvas, line, (10, y), FONT, FONT_SCALE,
-                    (200, 200, 200), FONT_THICKNESS, cv2.LINE_AA)
-        y += line_height
+    for q in [10, 50, 90]:
+        params = [cv2.IMWRITE_JPEG_QUALITY, q]
+        _, enc = cv2.imencode('.jpg', img, params)
+        size = len(enc)
+        decoded = cv2.imdecode(enc, cv2.IMREAD_GRAYSCALE)
+        label = f"JPEG Q={q}"
+        results[label] = decoded
+        ratio = original_size / size if size > 0 else 0
+        stats.append(f"{label}: {size:,} bytes (ratio: {ratio:.1f}×)")
 
-    return canvas
+    # RLE on binary version
+    _, binary = cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    rle_ratio = _rle_ratio(binary)
+    stats.append(f"RLE (binary): compression ratio {rle_ratio:.1f}×")
 
-
-def add_text_overlay(frame, text, position, color=(0, 255, 0), scale=0.5):
-    """
-    Adds styled text with a dark background rectangle onto a frame.
-    """
-    (text_w, text_h), baseline = cv2.getTextSize(text, FONT, scale, 1)
-    x, y = position
-
-    # Draw background rectangle
-    cv2.rectangle(frame, (x - 2, y - text_h - 4),
-                  (x + text_w + 4, y + baseline + 2),
-                  (0, 0, 0), cv2.FILLED)
-
-    # Draw text
-    cv2.putText(frame, text, (x, y), FONT, scale, color, 1, cv2.LINE_AA)
-    return frame
+    return results, stats
 
 
-def add_hud_overlay(frame, active_panels, preprocess_on):
-    """
-    Adds a Heads-Up Display showing key bindings and active panels
-    at the bottom of the main webcam frame.
-    """
-    h, w = frame.shape[:2]
+def _rle_ratio(binary_img):
+    flat = binary_img.flatten()
+    original_size = len(flat)
+    count = 1
+    runs = 0
+    for i in range(1, len(flat)):
+        if flat[i] == flat[i - 1]:
+            count += 1
+        else:
+            runs += 1
+            count = 1
+    runs += 1
+    compressed_size = runs * 2
+    return original_size / compressed_size if compressed_size > 0 else 0
 
-    # Semi-transparent overlay at bottom
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (0, h - 110), (w, h), (0, 0, 0), cv2.FILLED)
-    cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
 
-    y = h - 90
-    controls = [
-        "[1] Enhancement",
-        "[2] Analysis",
-        "[3] Compression",
-        "[4] Transforms",
-        "[H] Histogram",
-        "[P] Preprocess: " + ("ON" if preprocess_on else "OFF"),
-        "[ESC] Quit"
-    ]
-
-    # Draw controls in a row
-    x = 10
-    for ctrl in controls:
-        # Determine if this panel is active
-        key = ctrl[1]
-        is_active = key in active_panels
-
-        color = (0, 255, 0) if is_active else (150, 150, 150)
-        cv2.putText(frame, ctrl, (x, y), FONT, 0.35, color, 1, cv2.LINE_AA)
-        text_w = cv2.getTextSize(ctrl, FONT, 0.35, 1)[0][0]
-        x += text_w + 15
-
-        if x > w - 50:
-            x = 10
-            y += 18
-
-    # Title
-    cv2.putText(frame, "IP Course Project - Real-Time Emotion Detection",
-                (10, h - 95), FONT, 0.4, (0, 200, 255), 1, cv2.LINE_AA)
-
-    return frame
+def save_image_temp(img, fmt="png"):
+    """Saves an image to a temporary file and returns the path."""
+    suffix = f".{fmt}"
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    cv2.imwrite(path, img)
+    return path
